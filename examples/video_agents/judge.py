@@ -17,6 +17,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from . import ref2va_judging
 from .config import CANDIDATE, sample_reference_fields
 from .gemini_transport import transport_identity, validate_backend
 from .image_assets import reference_image_fields
@@ -40,6 +41,39 @@ def swap_pair(pair: dict) -> dict:
     return swapped
 
 
+def task_instructions(protocol: dict, samples) -> dict:
+    """The rubric fields of one manifest, in manifest key order; every sample in it must share one rubric.
+
+    T2V and I2V keep protocol["rubric"] unless the protocol freezes per-task ``rubrics``; Ref2VA requires its own.
+    instructions_version stays the judge's integer for every task: the evaluator rejects any other manifest value
+    and resumes by it. A Ref2VA manifest names its rubric version in task_instructions_version, and its rubric text
+    enters every evaluation signature.
+    """
+    chosen = set()
+    for sample in samples:
+        if ref2va_judging.is_ref2va(sample):
+            version = (protocol.get("instructions_versions") or {}).get(ref2va_judging.TASK)
+            text = (protocol.get("rubrics") or {}).get(ref2va_judging.TASK)
+            if version is None or text is None:
+                raise ValueError("Ref2VA judging needs the protocol's frozen ref2va rubric and instructions version")
+            ref2va_judging.check_rubric(version, text)
+            chosen.add((text, version))
+            continue
+        task, rubrics = sample.get("task"), protocol.get("rubrics") or {}
+        version = (protocol.get("instructions_versions") or {}).get(task, protocol["judge"]["instructions_version"])
+        if version != protocol["judge"]["instructions_version"]:
+            raise ValueError(f"The {task} rubric version differs from the judge's instructions version")
+        chosen.add((rubrics[task] if task in rubrics else protocol["rubric"], None))
+    if len(chosen) > 1:
+        raise ValueError("One manifest cannot mix rubrics; judge Ref2VA samples in manifests of their own")
+    text, version = chosen.pop() if chosen else (protocol["rubric"], None)
+    return {
+        "instructions_version": protocol["judge"]["instructions_version"],
+        **({"task_instructions_version": version} if version is not None else {}),
+        "instructions_how_to_compare": text,
+    }
+
+
 def build_manifests(protocol: dict, candidate_videos: dict[str, dict]) -> dict[str, dict]:
     """Each matchup uses the original prompt and the same candidate video."""
     pairs = {}
@@ -59,7 +93,9 @@ def build_manifests(protocol: dict, candidate_videos: dict[str, dict]) -> dict[s
                 "video_path_B": sample["references"][reference]["path"],
                 **reference_image_fields(sample),
             }
-            if "request" in sample or sample.get("target"):
+            if ref2va_judging.is_ref2va(sample):
+                pair.update(ref2va_judging.pair_fields(sample))
+            elif "request" in sample or sample.get("target"):
                 from .mixed_data import original_request
 
                 pair["prompt"] = original_request(sample)
@@ -68,8 +104,7 @@ def build_manifests(protocol: dict, candidate_videos: dict[str, dict]) -> dict[s
             pairs[pair_id] = pair
     base = {
         "schema_version": 1,
-        "instructions_version": protocol["judge"]["instructions_version"],
-        "instructions_how_to_compare": protocol["rubric"],
+        **task_instructions(protocol, protocol["samples"]),
         "metadata": {
             "pair_count": len(pairs),
             "prompt_count": len(candidate_videos),
@@ -116,10 +151,12 @@ def command(
     settings: dict | None = None,
     ledger: str = "",
     max_attempts: int | None = None,
+    media_cache: Path | None = None,
 ) -> list[str]:
     """Explicitly override the runner defaults to match the established comparison runs.
 
-    A secondary judge passes its own settings, a ledger suffix and its attempt budget.
+    A secondary judge passes its own settings, a ledger suffix and its attempt budget. Ref2VA comparisons may name
+    the shared cache of prepared reference media.
     """
     if order not in ORDERS:
         raise ValueError("Unknown presentation order")
@@ -170,6 +207,8 @@ def command(
         args.extend(["--max-output-tokens", str(settings["max_output_tokens"])])
     if settings.get("video_resolution") is not None:
         args.extend(["--video-resolution", settings["video_resolution"]])
+    if media_cache is not None:
+        args.extend(["--reference-media-cache", str(media_cache)])
     for pair_id in sorted(pair_ids):
         args.extend(["--pair-id", pair_id])
     return args

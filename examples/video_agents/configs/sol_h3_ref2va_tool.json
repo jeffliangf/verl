@@ -1,0 +1,68 @@
+{
+  "type": "function",
+  "function": {
+    "name": "sol_h3_ref2va",
+    "description": "Generate a video with synchronized audio from the attached reference media using Sol-H3 Ref2VA. The references (images, videos and audio) supply subjects, settings, styles, voices, sounds, or a source video to edit or continue; an image becomes a frame of the output only when the prompt makes it a first frame or keyframe. Every attached reference is sent to the generator in the order of the request's reference list. Preserve the user's subjects, actions, style, and requested output settings. The worker fixes sampling to eight steps, 24 fps, and its 768 short-edge/area-capped resolution policy.",
+    "parameters": {
+      "$id": "urn:verl:sol-h3-ref2va:1",
+      "type": "object",
+      "properties": {
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000,
+          "description": "Write the six-section reference format that the Ref2VA model was distilled on: subject_definitions, summary, retention_analysis, detailed_description, overall_soundscape, non_diegetic_music, in this order, each on its own line as its name and a colon. Name media only with the labels from the request's reference list (<Picture n>, <Video n>, <Audio n>), never with the user's own tags such as [Image1], @图片1 or 图1. subject_definitions: one line per referenced subject, \"<Subject 1> is the ... in <Picture 1>, with ...\" and the features a viewer would check, about 50-90 words each, plus a line for any <Video n> or <Audio n> with its role (a source video to edit or continue, a voice, music or a sound to copy or follow). summary: one or two plain sentences on the target video and what each reference supplies, with no bracketed task tag; an edit says what changes in <Video 1> and what stays. retention_analysis: one line per label, \"<Subject 1> (short name): fully_preserved - what is kept\", then what may change and in which shots, about 50-80 words each; visual markers fully_preserved, partially_preserved, attribute_transfer, weak_reference; audio markers fully_copy, partially_copy, reference, weak_reference. detailed_description: one or two sentences on the overall look, then [Shot 1], then \"[Shot N] At MM:SS.mmm,\" for each later cut inside the target duration; write each shot as direct instructions: what to keep from each reference, what happens and when, the camera, the look and the sound. Across all shots, aim for about 60-80 words per second of video. Dialogue and lyrics go in <d>[Language] ...</d> with speaker IDs (S1), (S2). overall_soundscape: two to four sentences on the ambience, the sound of each audible action, and how any <Audio n> is used. non_diegetic_music: one or two sentences on the instrumentation, tempo and mood, or N/A. Write more when the scene needs it; never pad or repeat. Keep the whole prompt under 16,000 characters (about 2,200 words). Write in English apart from dialogue, lyrics and visible text."
+        },
+        "target": {
+          "type": "object",
+          "properties": {
+            "duration_seconds": {
+              "type": "number",
+              "minimum": 4,
+              "maximum": 15,
+              "description": "Use the requested duration. When editing or continuing a source video and no duration is requested, match the source video's length. The worker rounds to 24 fps, then up to 107 + 17*k frames, k=0..15 (4.458..15.083 seconds), so every value from 4 to 15 is accepted. For exact lengths send frames/24, e.g. 10.125 for 243 frames."
+            },
+            "aspect_ratio": {
+              "type": "string",
+              "enum": [
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "description": "Use the requested shape. When editing or continuing a source video and no shape is requested, use the ratio closest to the source video. Reference images never set the shape. Dimensions follow the worker's 1344x768 area cap and multiples of 32."
+            },
+            "short_edge": {
+              "type": "integer",
+              "const": 768,
+              "default": 768,
+              "description": "The worker's only supported resolution setting; its area cap can reduce the actual short edge."
+            }
+          },
+          "required": [
+            "duration_seconds",
+            "aspect_ratio"
+          ],
+          "additionalProperties": false
+        },
+        "seed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "default": 42,
+          "description": "Reproducible random seed. Omitted or null uses 42."
+        }
+      },
+      "required": [
+        "prompt",
+        "target"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

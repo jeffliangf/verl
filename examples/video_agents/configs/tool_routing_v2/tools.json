@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "sol_h3",
-      "description": "Generate a video with synchronized audio using Sol-H3. Use t2va for text-to-video or fl2va to animate the supplied first-frame image. Preserve the user's subjects, actions, style, and requested output settings. Supports one first frame; the first-frame path is experimental. The worker fixes sampling to eight steps, 24 fps, and its 768 short-edge/area-capped resolution policy.",
+      "description": "Generate a video with synchronized audio using Sol-H3. Use t2va for text-to-video or fl2va to animate the supplied first-frame image. Preserve the user's subjects, actions, style, and requested output settings. Supports one first frame; the first-frame path is experimental. The worker fixes sampling to four steps, 24 fps, and its 768 short-edge/area-capped resolution policy.",
       "parameters": {
         "$id": "urn:verl:sol-h3:3",
         "type": "object",
@@ -113,7 +113,7 @@
     "type": "function",
     "function": {
       "name": "sol_h3_ref2va",
-      "description": "Generate a video with synchronized audio from the attached reference media using Sol-H3 Ref2VA. The references (images, videos and audio) supply subjects, settings, styles, voices, sounds, or a source video to edit or continue; an image becomes a frame of the output only when the prompt makes it a first frame or keyframe. Every attached reference is sent to the generator in the order of the request's attachment list. Preserve the user's subjects, actions, style, and requested output settings. The worker fixes sampling to eight steps, 24 fps, and its 768 short-edge/area-capped resolution policy.",
+      "description": "Generate a video with synchronized audio from the attached reference media using Sol-H3 Ref2VA. The references (images, videos and audio) supply subjects, settings, styles, voices, sounds, or a source video to edit or continue; an image becomes a frame of the output only when the prompt makes it a first frame or keyframe. Every attached reference is sent to the generator in the order of the request's attachment list. Preserve the user's subjects, actions, style, and requested output settings. The worker fixes sampling to four steps, 24 fps, and its 768 short-edge/area-capped resolution policy.",
       "parameters": {
         "$id": "urn:verl:sol-h3-ref2va:1",
         "type": "object",

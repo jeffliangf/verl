@@ -38,10 +38,19 @@ VIDEO_RESOLUTIONS = ("low", "medium", "high")
 # 2026-11-24: 1,814 -> 5,774 video tokens per 10-s pair at "high", same latency). Only the training secondary judge
 # uses this path; direct Vertex judges get their resolution through vertex_runner.
 API_VIDEO_RESOLUTION_MODELS = frozenset({"gemini-3.8-flash"})
+# A media handle carrying this key keeps the model's default media resolution. The Ref2VA judge marks its reference
+# videos with it, so the judge's video resolution reaches only the candidates and the source of a video edit.
+DEFAULT_RESOLUTION_HANDLE = "_verl_default_media_resolution"
 
 
 def uses_vertex(model):
     return model in VERTEX_MODELS
+
+
+def audio_mime_type(path):
+    if Path(path).suffix.lower() != ".wav":
+        raise ValueError(f"Judge audio must be prepared as WAV: {path}")
+    return "audio/wav"
 
 
 def check_video_resolution(model, resolution, setting="video resolution", *, gemini_api=False):
@@ -63,15 +72,16 @@ def check_video_resolution(model, resolution, setting="video resolution", *, gem
 
 
 def video_media_part(media_part, resolution):
-    """Wrap an evaluator's media_part so that every video part asks for this Gemini media resolution.
+    """Wrap an evaluator's media_part so that every candidate video part asks for this Gemini media resolution.
 
-    The reference image keeps the model default. build_interaction_request resolves media_part at call time, so a
-    module-level patch also covers the I2V rebuild in reference_images.
+    The reference image, audio and Ref2VA reference videos (handles marked DEFAULT_RESOLUTION_HANDLE) keep the model
+    default. build_interaction_request resolves media_part at call time, so a module-level patch also covers the
+    I2V and Ref2VA rebuilds in judge_worker.
     """
 
     def patched(kind, handle):
         part = media_part(kind, handle)
-        if kind == "video":
+        if kind == "video" and not handle.get(DEFAULT_RESOLUTION_HANDLE):
             part["resolution"] = resolution
         return part
 
@@ -163,7 +173,7 @@ def vertex_request(payload):
         if kind == "text" and set(part) == {"type", "text"}:
             parts.append(types.Part.from_text(text=part["text"]))
             continue
-        if kind not in {"image", "video"} or set(part) - {
+        if kind not in {"image", "video", "audio"} or set(part) - {
             "type",
             "uri",
             "data",
@@ -172,6 +182,8 @@ def vertex_request(payload):
             "resolution",
         }:
             raise ValueError("Unsupported Vertex media part")
+        if kind == "audio" and {"processing", "resolution"} & set(part):
+            raise ValueError("Vertex audio parts take no processing or media resolution")
         mime = part["mime_type"]
         if bool(part.get("uri")) == bool(part.get("data")):
             raise ValueError("Supply exactly one inline media URI or base64 data value")
@@ -261,6 +273,10 @@ def client_type(runner, model):
 
         def upload_image(self, path):
             return self._inline(path, runner.image_mime_type)
+
+        def upload_audio(self, path):
+            # Ref2VA reference audio, always prepared as 16 kHz mono PCM WAV.
+            return self._inline(path, audio_mime_type)
 
         def delete_file(self, name):
             return None  # Inline media creates no remote files.

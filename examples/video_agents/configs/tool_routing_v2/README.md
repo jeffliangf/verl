@@ -1,7 +1,11 @@
 # Tool-routing prompt v2: both Sol-H3 tools, one system turn
 
 One system turn for T2V, I2V and Ref2VA rows, so the policy chooses the tool itself. Each row's own content goes
-in the user turn. This is groundwork for a later multi-tool run; no run uses it yet.
+in the user turn. The joint routing run (12-04, `../../routing.py`, `prepare-routing`) uses it.
+
+**12-04:** both tools now say the worker fixes sampling to "four steps", not "eight steps": the gateway renders
+t2va/fl2va with the SMD T2VA 4-step student and ref2va with the SMD Ref2VA 4-step student (user's change). That
+sentence is the only difference from ce68e4cc; the token count of the system turn is unchanged.
 
 ## Files
 

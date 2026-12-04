@@ -31,7 +31,9 @@ SCORE_METRICS = (
     "val-aux/aa_eval/score/mean@1",
     "val-aux/movie_gen_video_bench/score/mean@1",
 )
-TASK_SCORE_METRICS = {task: f"val-core/{task}/score/mean@1" for task in ("t2v", "i2v")}
+TASK_SCORE_METRICS = {task: f"val-core/{task}/score/mean@1" for task in ("t2v", "i2v", "ref2va")}
+# Source-based selection (video_rl.checkpoint_selection_sources) stores one metric per "task/source".
+SOURCE_SCORE_PREFIX = "val-select/"
 OVERALL_SCORE = "val-core/overall/score/mean@1"
 COMPLETE_MARKER = "checkpoint_complete.json"
 
@@ -62,7 +64,8 @@ def register_tensorboard_run(run_dir, log_dir):
 
 def overall_score(metrics):
     """Balance the evaluated tasks (one or both) for unified runs, or the two legacy T2V datasets."""
-    keys = [key for key in TASK_SCORE_METRICS.values() if key in metrics] or SCORE_METRICS
+    keys = [key for key in metrics if key.startswith(SOURCE_SCORE_PREFIX)]
+    keys = keys or [key for key in TASK_SCORE_METRICS.values() if key in metrics] or SCORE_METRICS
     scores = [metrics.get(key) for key in keys]
     if any(value is None or not math.isfinite(value) for value in scores):
         return None
@@ -187,7 +190,8 @@ class VideoCheckpointCallback(CheckpointCallback):
         self._prune()
 
     def _selection_metrics(self, global_step, metrics):
-        if not any(key.startswith(("val-aux/t2v/", "val-aux/i2v/")) for key in metrics):
+        # Task-tagged evaluations log val-aux/<task>/<source>/...; a Ref2VA-only run logs only ref2va keys.
+        if not any(key.startswith(tuple(f"val-aux/{task}/" for task in TASK_SCORE_METRICS)) for key in metrics):
             return {key: metrics.get(key) for key in SCORE_METRICS}
         # Native metrics are grouped by source, whose batch sizes can differ.
         # Use the task means already computed from individual valid prompts.
@@ -212,6 +216,15 @@ class VideoCheckpointCallback(CheckpointCallback):
             )
         ):
             return {}
+        sources = self.config.video_rl.get("checkpoint_selection_sources")
+        if sources:
+            # Select on the listed evaluation sources only (e.g. the AA halves of each task).
+            selected = {}
+            for entry in sources:
+                task, source = str(entry).split("/", 1)
+                score = ((tasks.get(task) or {}).get("by_source") or {}).get(source, {}).get("score")
+                selected[f"{SOURCE_SCORE_PREFIX}{task}/{source}"] = score
+            return selected
         return {metric: tasks[task].get("score") for task, metric in TASK_SCORE_METRICS.items() if task in expected}
 
     def _publish_evaluation_media(self, global_step):

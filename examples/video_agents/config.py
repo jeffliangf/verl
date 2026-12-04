@@ -42,10 +42,14 @@ def reference_fields(protocol):
 
 
 def sample_reference_fields(protocol, sample):
-    """A mixed run may freeze fewer references for one task; other runs use one list for every sample."""
+    """A mixed run may freeze fewer references for one task; other runs use one list for every sample.
+
+    A sample judged under another task's rubric (routing.judging_sample) keeps its own references (reference_task)."""
     fields = reference_fields(protocol)
     by_task = protocol.get("reference_fields_by_task")
-    return tuple(f for f in fields if f in by_task[sample["task"]]) if by_task else fields
+    if not by_task:
+        return fields
+    return tuple(f for f in fields if f in by_task[sample.get("reference_task") or sample["task"]])
 
 
 def judging_protocol(protocol, *, validate):

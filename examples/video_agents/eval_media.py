@@ -38,7 +38,7 @@ def select_examples(samples: list[dict], samples_per_task: int) -> list[dict]:
     if len({sample["id"] for sample in samples}) != len(samples):
         raise ValueError("Validation sample IDs must be unique")
     result = []
-    for task in ("t2v", "i2v"):
+    for task in ("t2v", "i2v", "ref2va"):
         choices = [sample for sample in samples if sample.get("task", "t2v") == task]
         choices.sort(key=lambda sample: (hashlib.sha256(sample["id"].encode()).hexdigest(), sample["id"]))
         result.extend({"task": task, "id": sample["id"]} for sample in choices[:samples_per_task])

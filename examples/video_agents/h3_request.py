@@ -23,6 +23,7 @@ from pathlib import Path
 
 ASPECT_RATIOS = ("21:9", "16:9", "4:3", "1:1", "3:4", "9:16")
 MAX_IMAGE_BYTES = 20 * 2**20
+REF2VA_TOOL_ID = "urn:verl:sol-h3-ref2va:1"
 IMAGE_MIMES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 
 
@@ -115,6 +116,21 @@ def request_output(request):
     if "task" not in request:
         frames = {5: 124, 10: 243}[request["duration"]]
         width, height = 1344, 768
+    elif request["task"].strip().lower() == "ref2va":
+        from .ref2va_inputs import frame_count as ref2va_frame_count
+
+        # References are not frames: auto is 16:9, and the Ref2VA grid runs 107..362 frames.
+        target = request.get("target", {})
+        if not request.get("conditions"):
+            raise ValueError("Sol-H3 ref2va requires at least one reference")
+        if target.get("short_edge", 768) != 768:
+            raise ValueError("Sol-H3 only supports a 768-pixel target short_edge")
+        ratio = target.get("aspect_ratio") or "auto"
+        ratio = "16:9" if ratio == "auto" else ratio
+        if ratio not in ASPECT_RATIOS:
+            raise ValueError("Unsupported Sol-H3 aspect_ratio")
+        width, height = canvas_size(*map(int, ratio.split(":")))
+        frames = ref2va_frame_count(target.get("duration_seconds"))
     else:
         task = request["task"].strip().lower()
         conditions, target = request.get("conditions", []), request.get("target", {})
@@ -177,6 +193,9 @@ def request_summary(request):
     """Describe generation inputs to the policy without echoing base64 image payloads."""
     summary = deepcopy(request)
     for condition in summary.get("conditions", []):
+        if "uri" not in condition:
+            # Ref2VA references stay frozen by path and sha256; the H3 client inlines them at submission.
+            continue
         data = decode_image(condition.pop("uri"))
         condition.update(bytes=len(data), sha256=sha256(data).hexdigest())
     return summary
@@ -192,6 +211,34 @@ def tool_request(parameters, schema, *, sample=None):
     request = {key: deepcopy(value["default"]) for key, value in spec["properties"].items() if "default" in value}
     request.update(parameters)
     validator.validate(request)
+    if spec.get("$id") == REF2VA_TOOL_ID:
+        from .ref2va_inputs import check_call, file_request
+
+        if sample is None or sample.get("task") != "ref2va":
+            raise RuntimeError("The Ref2VA tool requires a bound Ref2VA sample")
+        if "allowed" in sample:
+            # An I2V row answered by sol_h3_ref2va (routing.ref2va_view): a set of allowed lengths and ratios.
+            from .routing import ref2va_call_failures
+
+            failures = ref2va_call_failures(sample, request)
+            if failures:
+                raise ValueError("; ".join(failures))
+            return file_request(sample, request)
+        checks = check_call(sample, request)
+        failures = []
+        if not checks["duration_correct"]:
+            failures.append(
+                f"duration resolves to {checks['emitted_frames']} frames; the request needs {checks['expected_frames']}"
+            )
+        if not checks["aspect_correct"]:
+            failures.append(f"aspect_ratio must be {sample['target']['aspect_ratio']}")
+        if not checks["labels_in_table"]:
+            failures.append("labels not in the reference list: " + ", ".join(checks["unknown_labels"]))
+        if not checks["no_user_tags"]:
+            failures.append("user tags left in the prompt: " + ", ".join(checks["user_tags"][:5]))
+        if failures:
+            raise ValueError("; ".join(failures))
+        return file_request(sample, request)
     if spec.get("$id") == "urn:verl:sol-h3:3":
         from .image_assets import image_bytes
 

@@ -1,7 +1,8 @@
 # Ref2VA judge (rubric R1): specification and wiring plan
 
-**Status: specification only. Nothing in the RL code uses this yet.** This folder freezes what the Ref2VA judge is,
-exactly as validated on 2026-11-25. It also lists what to change to wire it into the video-agents RL run.
+**Status: wired into the RL code (2026-11-28) by `examples/video_agents/ref2va_judging.py`, rubric R1.1 for every
+Ref2VA row.** This folder freezes what the Ref2VA judge is, exactly as validated on 2026-11-25 (R1) and 2026-11-26
+(R1.1). Section 3 is the wiring plan that implementation followed.
 
 Evidence and every experiment are in `~/rl-benchmarks/ref2va-judge-study-20261125/README.md`. The best-of-4 picks
 made with this judge are in `~/verl/data/pai_r2v_eval200_smd_h3_raw_vs_cir/bestof4/judge-argon-r1/`.

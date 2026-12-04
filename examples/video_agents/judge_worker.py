@@ -22,8 +22,9 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from . import ref2va_judging
 from .gemini_files import UploadJournal, metadata_url, valid_name
-from .gemini_transport import VIDEO_RESOLUTIONS, resolved_model, vertex_runner
+from .gemini_transport import DEFAULT_RESOLUTION_HANDLE, VIDEO_RESOLUTIONS, resolved_model, vertex_runner
 from .image_assets import image_bytes
 from .observability import record_event, timed_stage
 from .storage import load_external
@@ -110,6 +111,74 @@ def reference_images(runner):
         runner.GeminiRestClient = original_client
         runner.build_interaction_request = original_build
         runner.image_mime_type = original_mime
+
+
+@contextmanager
+def reference_media(runner, cache):
+    """Judge Ref2VA pairs with their labelled references, prepared as validated; other requests pass unchanged.
+
+    Enter it after reference_images. The evaluator builds its two-video request and a private marker carries the
+    pair. Before evaluate(), each reference is prepared (once per sha256, into ``cache``), uploaded or inlined, and
+    introduced by its label after the prompt (ref2va_judge/README.md section 1). This happens once per comparison,
+    not per HTTP attempt. SharedUploads owns cleanup when enabled.
+    """
+    if not callable(getattr(runner, "build_interaction_request", None)) or not isinstance(
+        getattr(runner, "GeminiRestClient", None), type
+    ):
+        yield
+        return
+    original_client = runner.GeminiRestClient
+    original_build = runner.build_interaction_request
+    marker = "_verl_ref2va_request"
+
+    def build(**kwargs):
+        payload = original_build(**kwargs)
+        if ref2va_judging.is_ref2va_pair(kwargs["pair"]):
+            if not callable(getattr(runner, "media_part", None)):
+                raise RuntimeError("Ref2VA judging needs an evaluator with a module-level media_part")
+            if kwargs.get("video_processing") != "standard" or kwargs["pair"].get("reference_image") is not None:
+                raise ValueError("Ref2VA judging uses standard video processing and no first-frame image")
+            payload[marker] = kwargs["pair"]
+        return payload
+
+    class ReferenceMediaClient(original_client):
+        def upload_audio(self, path):
+            upload = getattr(super(), "upload_audio", None)
+            # The Gemini API evaluator has no audio upload; Interactions requests take audio inline.
+            return upload(path) if upload is not None else ref2va_judging.inline_audio(path)
+
+        def evaluate(self, request_payload, *, require_agentic_steps):
+            pair = request_payload.get(marker)
+            if pair is None:
+                return super().evaluate(request_payload, require_agentic_steps=require_agentic_steps)
+            uploads, parts = [], []
+            try:
+                for reference in pair["references"]:
+                    kind = reference["kind"]
+                    upload = {"image": self.upload_image, "video": self.upload_video, "audio": self.upload_audio}[kind]
+                    handle = upload(ref2va_judging.prepared(cache, reference))
+                    uploads.append(handle)
+                    if kind == "video" and not reference.get("edit_source"):
+                        handle = {**handle, DEFAULT_RESOLUTION_HANDLE: True}
+                    parts.append(runner.media_part(kind, handle))
+                payload = {key: value for key, value in request_payload.items() if key != marker}
+                payload = ref2va_judging.labelled_request(payload, pair, parts)
+                return super().evaluate(payload, require_agentic_steps=require_agentic_steps)
+            finally:
+                for handle in uploads:
+                    if handle.get("name"):
+                        try:
+                            self.delete_file(handle["name"])
+                        except runner.EvalError:
+                            print("Warning: Gemini reference media cleanup failed.", flush=True)
+
+    runner.GeminiRestClient = ReferenceMediaClient
+    runner.build_interaction_request = build
+    try:
+        yield
+    finally:
+        runner.GeminiRestClient = original_client
+        runner.build_interaction_request = original_build
 
 
 @contextmanager
@@ -261,6 +330,9 @@ def parallel_pairs(runner, *, keep_uploaded_files=False):
         def upload_image(self, path):
             return self.shared_upload("image", path, super().upload_image)
 
+        def upload_audio(self, path):
+            return self.shared_upload("audio", path, super().upload_audio)
+
         def shared_upload(self, kind, path, upload):
             key = (kind, str(Path(path).resolve()))
             with lock:
@@ -312,7 +384,8 @@ def parallel_pairs(runner, *, keep_uploaded_files=False):
             discard = [key for key, future in uploads.items() if not failed_only or future.exception() is not None]
             for key in discard:
                 future = uploads.pop(key)
-                if future.exception() is None:
+                # Inline media (Vertex, Gemini-API audio) has no remote file to delete.
+                if future.exception() is None and future.result()[1].get("name"):
                     client, file_object = future.result()
                     try:
                         original_client.delete_file(client, file_object["name"])
@@ -331,7 +404,7 @@ def parallel_pairs(runner, *, keep_uploaded_files=False):
         del runner._verl_reset_uploads
         if not keep_uploaded_files:
             for future in uploads.values():
-                if future.done() and future.exception() is None:
+                if future.done() and future.exception() is None and future.result()[1].get("name"):
                     client, file_object = future.result()
                     try:
                         original_client.delete_file(client, file_object["name"])
@@ -350,6 +423,7 @@ def parse_options(argv=None):
     parser.add_argument("--address-family", choices=("ipv4", "auto"), default="ipv4")
     parser.add_argument("--parallel-pairs", action="store_true")
     parser.add_argument("--video-resolution", choices=VIDEO_RESOLUTIONS, help="Vertex media resolution of video parts")
+    parser.add_argument("--reference-media-cache", type=Path, help="Cache of prepared Ref2VA references")
     args, forwarded = parser.parse_known_args(argv)
     if not math.isfinite(args.file_control_timeout) or args.file_control_timeout <= 0:
         parser.error("--file-control-timeout must be finite and positive")
@@ -360,10 +434,15 @@ def main(argv=None):
     args, forwarded = parse_options(argv)
     runner = load_external(args.runner)
     settings = runner.parse_args(forwarded)
+    media_cache = args.reference_media_cache or args.timings.parent / ref2va_judging.CACHE_NAME
     with vertex_runner(runner, resolved_model(runner, settings), args.video_resolution):
         instrument_client(runner, args.timings, args.file_control_timeout)
         record_event(args.timings, "gemini_network", "configured", address_family=args.address_family)
-        with gemini_address_family(args.address_family), reference_images(runner):
+        with (
+            gemini_address_family(args.address_family),
+            reference_images(runner),
+            reference_media(runner, media_cache),
+        ):
             if args.parallel_pairs:
                 with parallel_pairs(runner, keep_uploaded_files="--keep-uploaded-files" in forwarded):
                     return runner.main(forwarded)

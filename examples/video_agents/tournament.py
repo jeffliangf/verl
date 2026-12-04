@@ -15,7 +15,7 @@ import subprocess
 from math import isfinite
 from pathlib import Path
 
-from . import h3, judge, scoring
+from . import h3, judge, ref2va_judging, scoring
 from .config import CANDIDATE, judging_protocol, reference_fields, sample_reference_fields
 from .dataset import verify_references
 from .h3_request import request_summary
@@ -337,14 +337,15 @@ def tournament_manifests(sample: dict, candidates: list[dict], protocol: dict) -
             "video_path_B": candidates[j]["path"],
             **reference_image_fields(sample),
         }
-        if "request" in sample or sample.get("target"):
+        if ref2va_judging.is_ref2va(sample):
+            pairs[f"{i}_vs_{j}"].update(ref2va_judging.pair_fields(sample))
+        elif "request" in sample or sample.get("target"):
             from .mixed_data import original_request
 
             pairs[f"{i}_vs_{j}"]["prompt"] = original_request(sample)
     base = {
         "schema_version": 1,
-        "instructions_version": protocol["judge"]["instructions_version"],
-        "instructions_how_to_compare": protocol["rubric"],
+        **judge.task_instructions(protocol, [sample]),
         "metadata": {"pair_count": len(pairs), "prompt_count": 1, "excluded_models": []},
     }
     return {
@@ -374,13 +375,17 @@ def run_judgments(directory: Path, protocol: dict, manifests: dict, *, allow_fal
         timed_out = False
         if pending:
             timeout = protocol["timeouts"]["judge_pass"]
+            ref2va = any(ref2va_judging.is_ref2va_pair(pair) for pair in manifest["pairs"].values())
+            media_cache = ref2va_judging.media_cache_dir(protocol, directory) if ref2va else None
             try:
                 with (
                     timed_stage(directory / "judge/timings.jsonl", "gemini_pass", order=order, timeout_seconds=timeout),
                     log_path.open("ab") as log,
                 ):
                     subprocess.run(
-                        judge.command(directory, protocol, order, pending, allow_fallback=allow_fallback),
+                        judge.command(
+                            directory, protocol, order, pending, allow_fallback=allow_fallback, media_cache=media_cache
+                        ),
                         check=True,
                         timeout=timeout,
                         stdout=log,

@@ -33,6 +33,9 @@ from .h3 import generation_slot
 from .h3_request import tool_request
 from .image_assets import image_bytes, upright_observation
 from .observability import ProviderError, failure_record, record_event, timed_stage
+from .routing import OWN_TOOL, WRONG_TOOL, ToolNotAllowed, call_sample, judging_sample
+from .routing import kind as routing_kind
+from .routing import routing as routing_block
 from .storage import item_key, run_lock, write_json
 from .streaming_judge import StreamingJudge
 from .tournament import (
@@ -46,6 +49,9 @@ from .tournament import (
 
 # Decoded tokens kept with an invalid call, so the policy's actual output can be read.
 RESPONSE_TAIL_TOKENS = 512
+# sol_h3 serves T2V and I2V rows; sol_h3_ref2va serves Ref2VA rows. One executor handles both. A row with a
+# routing block (routing.py) offers both, in this order, and allows the ones its attachments permit.
+TOOL_NAMES = ("sol_h3", "sol_h3_ref2va")
 
 
 def log(message: str):
@@ -81,14 +87,16 @@ class SolH3Tool(BaseTool):
 
     async def execute(self, instance_id, parameters, **kwargs):
         agent_data = kwargs["agent_data"]
-        request = await asyncio.to_thread(
-            self.build_request,
-            parameters,
-            agent_data._active_tool_schemas[0],
-            sample=getattr(self, "bound_sample", None),
-        )
+        # H3TerminalLoop binds one copy per offered tool, with that tool's raw schema and name.
+        schema = getattr(self, "raw_schema", None) or agent_data._active_tool_schemas[0]
+        tool_name = schema["function"]["name"]
+        sample = getattr(self, "bound_sample", None)
+        if sample is not None:
+            sample = call_sample(sample, tool_name)
+        request = await asyncio.to_thread(self.build_request, parameters, schema, sample=sample)
         directory = getattr(self, "bound_video_directory", self.output_dir / "videos" / item_key(instance_id))
         timing_path = getattr(agent_data, "_video_timing_path", directory / "timings.jsonl")
+        ref2va = request.get("task") == "ref2va"
         with timed_stage(timing_path, "h3_slot_wait", artifact=str(directory)):
             await self.slots.acquire()
         try:
@@ -97,11 +105,13 @@ class SolH3Tool(BaseTool):
                 def generate():
                     # Keep the shared slot in the executor thread until its H3
                     # subprocess has exited, including if this coroutine is cancelled.
+                    # Ref2VA renders run on their own worker pool, so they hold their own slots.
                     with generation_slot(
                         self.output_dir,
-                        self.protocol["h3_max_inflight"],
+                        self.protocol["h3_max_inflight_ref2va" if ref2va else "h3_max_inflight"],
                         timing_path,
-                        process_limit=getattr(self, "process_limit", None),
+                        process_limit=getattr(self, "process_limit_ref2va" if ref2va else "process_limit", None),
+                        pool="ref2va" if ref2va else None,
                     ):
                         return generate_video(directory, self.protocol, request)
 
@@ -118,6 +128,7 @@ class SolH3Tool(BaseTool):
                 write_json(directory / "failure.json", failure_record(exc, directory=str(directory)))
         finally:
             self.slots.release()
+        result["tool"] = tool_name
         agent_data.extra_fields["h3_result"] = result
         return ToolResponse(text=json.dumps({"status": result["status"], "artifact": str(directory)})), None, {}
 
@@ -149,7 +160,7 @@ class H3TerminalLoop(ToolAgentLoop):
 
     async def _handle_generating_state(self, agent_data, sampling_params, ignore_termination=False):
         # Admission waits do not spend the active request's stall deadline.
-        slots = self.tools["sol_h3"].policy_slots if self.policy_cache is not None else None
+        slots = self.tools[self.tool_name].policy_slots if self.policy_cache is not None else None
         if slots is not None:
             await slots.acquire()
         try:
@@ -159,7 +170,7 @@ class H3TerminalLoop(ToolAgentLoop):
                 slots.release()
 
     async def _generate_with_deadline(self, agent_data, sampling_params, ignore_termination=False):
-        timeout = self.llm_timeout or self.tools["sol_h3"].protocol["timeouts"]["llm"]
+        timeout = self.llm_timeout or self.tools[self.tool_name].protocol["timeouts"]["llm"]
         agent_data._video_timing_path = self.timing_path
         with timed_stage(self.timing_path, "llm", **self.timing_fields, timeout_seconds=timeout) as timing:
             try:
@@ -177,25 +188,33 @@ class H3TerminalLoop(ToolAgentLoop):
 
     async def _handle_processing_tools_state(self, agent_data):
         calls, reason = agent_data.tool_calls, None
+        name = calls[0].name if len(calls) == 1 else None
         if len(calls) != 1:
             reason = f"expected one tool call, got {len(calls)}"
-        elif calls[0].name != "sol_h3":
-            reason = f"unknown tool {calls[0].name!r}"
+        elif name not in self.tools:
+            reason = f"unknown tool {name!r}"
         else:
             try:
-                tool = self.tools["sol_h3"]
+                tool = self.tools[name]
+                sample = getattr(tool, "bound_sample", None)
+                if sample is not None:
+                    # A tool the row's attachments rule out is rejected here, before anything renders.
+                    sample = call_sample(sample, name)
                 await asyncio.to_thread(
-                    tool.build_request,
-                    json.loads(calls[0].arguments),
-                    agent_data._active_tool_schemas[0],
-                    sample=getattr(tool, "bound_sample", None),
+                    tool.build_request, json.loads(calls[0].arguments), tool.raw_schema, sample=sample
                 )
+            except ToolNotAllowed as exc:
+                reason = str(exc)
             except ValidationError as exc:
                 reason = f"invalid arguments: {exc.message}"
             except (ValueError, TypeError) as exc:
                 reason = f"invalid arguments: {exc}"
         if reason:
-            agent_data.extra_fields["h3_result"] = {"status": "invalid_call", "reason": reason[:500]}
+            agent_data.extra_fields["h3_result"] = {
+                "status": "invalid_call",
+                "reason": reason[:500],
+                **({"tool": name} if name in TOOL_NAMES else {}),
+            }
             return AgentState.TERMINATED
         await super()._handle_processing_tools_state(agent_data)
         result = agent_data.extra_fields.get("h3_result", {"status": "missing", "error": "the tool returned nothing"})
@@ -213,16 +232,23 @@ class H3TerminalLoop(ToolAgentLoop):
         self.timing_fields = {key: kwargs[key] for key in ("uid", "session_id") if key in kwargs}
         schemas = kwargs.get("tools")
         template_kwargs = kwargs.get("chat_template_kwargs")
+        names = [schema.get("function", {}).get("name") for schema in schemas] if isinstance(schemas, list) else []
         if (
-            not isinstance(schemas, list)
-            or len(schemas) != 1
-            or schemas[0].get("function", {}).get("name") != "sol_h3"
+            not names
+            or len(set(names)) != len(names)
+            or not set(names) <= set(TOOL_NAMES)
             or not isinstance(template_kwargs, dict)
         ):
-            raise ValueError("Each dataset row must supply sol_h3 tools and chat_template_kwargs")
+            raise ValueError(
+                "Each dataset row must supply sol_h3 and/or sol_h3_ref2va, each once, and chat_template_kwargs"
+            )
+        # The first offered tool's copy carries the shared policy slots and timeouts; every copy shares them.
+        self.tool_name = names[0]
         # Tool instances are shared across concurrent rollouts. Keep parser metadata
         # local to this loop, while sharing the executor's semaphore and protocol.
-        tool = copy(self.tools["sol_h3"])
+        # One executor serves both tool names; it is registered under the first dataset row's name.
+        registered = self.tools.get("sol_h3") or next(iter(self.tools.values()))
+        tool = copy(registered)
         tool.output_dir = Path(self.config.video_rl.output_dir)
         tool.protocol = runtime_protocol(tool.protocol, self.config.video_rl)
         # The run-wide H3 slots are lock files in the run directory (NFS). Each agent
@@ -232,6 +258,9 @@ class H3TerminalLoop(ToolAgentLoop):
         workers = getattr(getattr(rollout, "agent", None), "num_workers", None)
         if type(limit) is int and type(workers) is int and limit > 0 and workers > 0:
             tool.process_limit = math.ceil(limit / workers)
+        limit = tool.protocol.get("h3_max_inflight_ref2va")
+        if type(limit) is int and type(workers) is int and limit > 0 and workers > 0:
+            tool.process_limit_ref2va = math.ceil(limit / workers)
         self.llm_timeout = tool.protocol["timeouts"]["llm"]
         if kwargs.get("_video_evaluation", False):
             # Held-out turns may decode past the training cap. Training requests keep the
@@ -265,8 +294,25 @@ class H3TerminalLoop(ToolAgentLoop):
             if tool.bound_sample.get("image"):
                 await asyncio.to_thread(image_bytes, tool.bound_sample["image"])
                 kwargs["raw_prompt"] = await asyncio.to_thread(upright_observation, kwargs["raw_prompt"])
-        tool.tool_schema = OpenAIFunctionToolSchema.model_validate(schemas[0])
-        self.tools = {"sol_h3": tool}
+            elif tool.bound_sample.get("task") == "ref2va":
+                kwargs["raw_prompt"] = await asyncio.to_thread(upright_observation, kwargs["raw_prompt"])
+            own = OWN_TOOL[tool.bound_sample["task"]]
+            if routing_block(tool.bound_sample) is not None:
+                if names != list(TOOL_NAMES):
+                    raise ValueError("A routing row must offer both tools, sol_h3 first")
+            elif names != [own]:
+                raise ValueError(f"{tool.bound_sample['task']} rows without a routing block must offer only {own}")
+        elif len(names) != 1:
+            raise ValueError("Only routing rows may offer both tools")
+        # One executor copy per offered tool, each with that tool's raw schema: execute() and the call checks use
+        # the called tool's own schema and the sample in its form.
+        self.tools = {}
+        for schema in schemas:
+            instance = copy(tool)
+            instance.tool_schema = OpenAIFunctionToolSchema.model_validate(schema)
+            instance.name = schema["function"]["name"]
+            instance.raw_schema = schema
+            self.tools[instance.name] = instance
         # Render the raw schema so JSON Schema fields such as maxLength survive
         # the native parser's narrower Pydantic model.
         self.tool_schemas = schemas
@@ -408,6 +454,14 @@ class TournamentWorker(AgentLoopWorkerTQBase):
                 f"Use {expected_n} sampled rollouts for this {'validation' if validate else 'training'} group"
             )
         sample = self.samples[partition][prompt["extra_info"]["id"]]
+        # The judge sees the sample in its rubric's form (routing.judging_sample); records keep the row's own task.
+        judged = judging_sample(sample)
+        routed = routing_block(sample) is not None
+        task_fields = (
+            {"task": sample["task"], "source": sample["source"], "kind": routing_kind(sample)}
+            if "task" in sample
+            else {}
+        )
         protocol = judging_protocol(self.protocol, validate=validate)
         await tq.async_kv_put(key=uid, partition_id=partition, tag={"status": "running"})
         stream = None
@@ -417,7 +471,7 @@ class TournamentWorker(AgentLoopWorkerTQBase):
                 self.protocol.get("judge_streaming", False)
                 or (validate and protocol.get("eval_repair", {}).get("enabled", False))
             ):
-                stream = StreamingJudge(directory, protocol, sample, validate=validate)
+                stream = StreamingJudge(directory, protocol, judged, validate=validate)
                 await stream.start()
 
             async def rollout(i):
@@ -468,13 +522,15 @@ class TournamentWorker(AgentLoopWorkerTQBase):
                 score_group,
                 directory,
                 protocol,
-                sample,
+                judged,
                 [output.extra_fields["h3_result"] for output in results],
                 validate=validate,
                 **({"streamed": True} if stream is not None or cached_judge else {}),
             )
             for i, (output, reward) in enumerate(zip(results, rewards, strict=True)):
                 reward.update(self.reward_metadata(output))
+                if routed:
+                    reward.update(routing_metadata(output))
                 output.reward_score = reward["score"]
                 output.extra_fields["reward_extra_info"] = reward
                 await super()._agent_loop_postprocess(output, validate, session_id=i, **prompt)
@@ -484,7 +540,7 @@ class TournamentWorker(AgentLoopWorkerTQBase):
                 "uid": uid,
                 "sample_id": sample["id"],
                 "rewards": rewards,
-                **({"task": sample["task"], "source": sample["source"]} if "task" in sample else {}),
+                **task_fields,
             }
         except BaseException as exc:
             # A held-out prompt that cannot be scored for any reason is excluded
@@ -500,7 +556,7 @@ class TournamentWorker(AgentLoopWorkerTQBase):
                 uid=uid,
                 sample_id=sample["id"],
                 policy_step=int(prompt["global_steps"]),
-                **({"task": sample["task"], "source": sample["source"]} if "task" in sample else {}),
+                **task_fields,
             )
             write_json(directory / "failure.json", failure)
             log(
@@ -715,7 +771,40 @@ def training_task_summary(records):
             "judge_fallbacks": fallbacks,
             "judge_coverage": 1 - fallbacks / comparisons if comparisons else None,
         }
+        if any("called_sol_h3" in r for r in rewards):
+            result[task]["tool_calls"] = tool_counts(rewards)
+            kinds = sorted({r["kind"] for r in groups if "kind" in r})
+            result[task]["tool_calls_by_kind"] = {
+                name: tool_counts(
+                    [reward for r in groups if r.get("kind") == name and not r["dropped"] for reward in r["rewards"]]
+                )
+                for name in kinds
+            }
     return result
+
+
+def routing_metadata(output):
+    """Episode accounting on routing rows; never changes the video-quality reward.
+
+    Which tool the turn called (none for a turn without a call) and whether it named a tool the row does not allow.
+    Every routing row's trajectory carries the same keys, so the trainer logs their batch means."""
+    result = output.extra_fields.get("h3_result") or {}
+    tool = result.get("tool")
+    return {
+        "called_sol_h3": float(tool == "sol_h3"),
+        "called_sol_h3_ref2va": float(tool == "sol_h3_ref2va"),
+        "wrong_tool": float(str(result.get("reason", "")).startswith(WRONG_TOOL)),
+    }
+
+
+def tool_counts(rewards):
+    """Turns per called tool, turns without a call, and calls to a tool the row does not allow."""
+    return {
+        "turns": len(rewards),
+        "sol_h3": int(sum(r.get("called_sol_h3", 0) for r in rewards)),
+        "sol_h3_ref2va": int(sum(r.get("called_sol_h3_ref2va", 0) for r in rewards)),
+        "wrong_tool": int(sum(r.get("wrong_tool", 0) for r in rewards)),
+    }
 
 
 def evaluation_summary(
@@ -743,6 +832,7 @@ def evaluation_summary(
         "score": mean("score"),
         **{f"vs_{reference}": mean(f"vs_{reference}") for reference in fields},
         "invalid_calls": sum(reward["valid_call"] == 0 for reward in valid),
+        **({"tool_calls": tool_counts(valid)} if any("called_sol_h3" in reward for reward in valid) else {}),
         "dropped_examples": sorted(
             (
                 {

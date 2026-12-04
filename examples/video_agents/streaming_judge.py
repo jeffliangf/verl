@@ -27,13 +27,20 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from . import judge
+from . import judge, ref2va_judging
 from .config import judging_protocol
 from .dataset import verify_references
 from .gemini_files import UploadJournal
 from .gemini_transport import api_video_resolution, read_api_key, vertex_runner
 from .image_assets import image_bytes
-from .judge_worker import gemini_address_family, instrument_client, parallel_pairs, parse_options, reference_images
+from .judge_worker import (
+    gemini_address_family,
+    instrument_client,
+    parallel_pairs,
+    parse_options,
+    reference_images,
+    reference_media,
+)
 from .observability import ProviderError, record_event, timed_stage
 from .storage import file_sha256, freeze_json, guard_parent, load_external, read_json, write_json
 from .tournament import check_dependencies, tournament_manifests
@@ -317,6 +324,8 @@ def run_stream(directory, runner, secondary_runner=None):
     check_dependencies(protocol)
     if isinstance(sample.get("image"), dict):
         image_bytes(sample["image"])
+    if ref2va_judging.is_ref2va(sample):
+        ref2va_judging.verify_media(sample)
     if validate:
         verify_references([sample])
         if protocol.get("eval_repair", {}).get("enabled", False):
@@ -557,13 +566,17 @@ def main():
                 protocol["timeouts"]["judge_control"],
             )
         deferred = protocol.get("judge_background_cleanup", False)
+        # Ref2VA references are prepared once per run, shared by every group and both judges.
+        media_cache = ref2va_judging.media_cache_dir(protocol, args.directory)
         with (
             readers(args.directory, protocol) if deferred else nullcontext(),
             record_fatal(root),
             gemini_address_family("ipv4"),
             reference_images(runner),
+            reference_media(runner, media_cache),
             parallel_pairs(runner, keep_uploaded_files=deferred),
             reference_images(secondary_runner) if secondary_runner is not None else nullcontext(),
+            reference_media(secondary_runner, media_cache) if secondary_runner is not None else nullcontext(),
             # Delete the secondary judge's uploads as soon as its pass ends.
             parallel_pairs(secondary_runner, keep_uploaded_files=False)
             if secondary_runner is not None

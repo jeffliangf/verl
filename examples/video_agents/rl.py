@@ -89,13 +89,20 @@ def prompt_rows(path: Path) -> list[dict]:
     return result
 
 
-def dataset_records(samples: list[dict], split: str, tools: list[dict]) -> list[dict]:
-    """Materialize complete model inputs; rollout consumes these saved fields verbatim."""
+def dataset_records(samples: list[dict], split: str, tools) -> list[dict]:
+    """Materialize complete model inputs; rollout consumes these saved fields verbatim.
+
+    ``tools`` is the row tool list, or for the joint run {"paired": sol_h3, "ref2va": sol_h3_ref2va}: T2V/I2V rows
+    keep sol_h3 and Ref2VA rows get only sol_h3_ref2va. Joint rows all carry a ``videos`` list (empty for T2V/I2V)
+    so the dataset's columns are typed the same way.
+    """
     from .mixed_data import OBSERVATION_MAX_PIXELS, observation
 
+    joint = isinstance(tools, dict)
     records = []
     for index, sample in enumerate(samples):
         mixed = "task" in sample
+        row_tools = (tools["ref2va"] if sample.get("task") == "ref2va" else tools["paired"]) if joint else tools
         record = {
             "data_source": sample["source"],
             "agent_name": "h3_terminal",
@@ -106,7 +113,7 @@ def dataset_records(samples: list[dict], split: str, tools: list[dict]) -> list[
                     "content": observation(sample) if mixed else GENERATION_INSTRUCTION.format(prompt=sample["prompt"]),
                 },
             ],
-            "tools": deepcopy(tools),
+            "tools": deepcopy([row_tools] if joint else row_tools),
             "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "xhigh"},
             "reward_model": {"style": "rule", "ground_truth": ""},
             "extra_info": {"id": sample["id"], "index": index, "split": split},
@@ -117,6 +124,11 @@ def dataset_records(samples: list[dict], split: str, tools: list[dict]) -> list[
             record["images"] = (
                 [{"image": sample["image"]["path"], "max_pixels": OBSERVATION_MAX_PIXELS}] if sample["image"] else []
             )
+            if sample["task"] == "ref2va":
+                record["images"] = deepcopy(sample["observation"]["images"])
+                record["videos"] = deepcopy(sample["observation"]["videos"])
+            elif joint:
+                record["videos"] = []
         records.append(record)
     return records
 
@@ -186,7 +198,8 @@ def prepare(args) -> dict:
 def save_prepared(args, protocol, schema):
     """Persist immutable native datasets and tools for either protocol version."""
     directory, data_dir = local_path(args.run_dir), local_path(args.data_dir)
-    records = {split: dataset_records(protocol["samples"][split], split, [schema]) for split in ("train", "val")}
+    tools = schema if isinstance(schema, dict) and "function" not in schema else [schema]
+    records = {split: dataset_records(protocol["samples"][split], split, tools) for split in ("train", "val")}
     contents = {
         split: "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows) for split, rows in records.items()
     }
@@ -215,12 +228,24 @@ def save_prepared(args, protocol, schema):
     }
 
 
+def multimodal_limits(protocol):
+    """The most images and videos any frozen observation shows the policy."""
+    images = videos = 0
+    for samples in protocol["samples"].values():
+        for sample in samples:
+            observation = sample.get("observation") or {}
+            images = max(images, len(observation.get("images", [])) or int(bool(sample.get("image"))))
+            videos = max(videos, len(observation.get("videos", [])))
+    return images, videos
+
+
 def sample_overrides(protocol):
     """Image and dataset settings implied by the frozen samples, shared by every launcher."""
-    has_images = any(sample.get("image") for samples in protocol["samples"].values() for sample in samples)
+    images, videos = multimodal_limits(protocol)
     mixed = protocol.get("tool_contract") == "urn:verl:sol-h3:3"
     return [
-        *(["actor_rollout_ref.rollout.engine_kwargs.vllm.limit_mm_per_prompt.image=1"] if has_images else []),
+        *([f"actor_rollout_ref.rollout.engine_kwargs.vllm.limit_mm_per_prompt.image={images}"] if images else []),
+        *([f"actor_rollout_ref.rollout.engine_kwargs.vllm.limit_mm_per_prompt.video={videos}"] if videos else []),
         *(
             [
                 "data.custom_cls.path=pkg://examples.video_agents.native_dataset",
@@ -234,11 +259,12 @@ def sample_overrides(protocol):
 
 def check_sample_settings(protocol, config):
     """Reject launch overrides that would hide first frames from the policy."""
-    if (
-        any(sample.get("image") for samples in protocol["samples"].values() for sample in samples)
-        and config.actor_rollout_ref.rollout.engine_kwargs.vllm.limit_mm_per_prompt.image < 1
-    ):
-        raise ValueError("I2V samples require vLLM limit_mm_per_prompt.image >= 1")
+    images, videos = multimodal_limits(protocol)
+    limits = config.actor_rollout_ref.rollout.engine_kwargs.vllm.limit_mm_per_prompt
+    if images and limits.get("image", 0) < images:
+        raise ValueError(f"These samples require vLLM limit_mm_per_prompt.image >= {images}")
+    if videos and limits.get("video", 0) < videos:
+        raise ValueError(f"These samples require vLLM limit_mm_per_prompt.video >= {videos}")
     if protocol.get("tool_contract") == "urn:verl:sol-h3:3" and (
         config.data.custom_cls.path != "pkg://examples.video_agents.native_dataset"
         or config.data.custom_cls.name != "VideoRLDataset"
@@ -355,7 +381,12 @@ def training_config(args):
 
 
 def check_tokens(config):
-    """Count the same tools and image tokens seen by the native rollout processor."""
+    """Count the same tools and image tokens seen by the native rollout processor.
+
+    VIDEO_RL_TOKEN_CHECK_WORKERS > 1 counts rows in that many worker processes (same result, faster).
+    """
+    from omegaconf import OmegaConf
+
     from verl.utils import hf_processor, hf_tokenizer
 
     tokenizer = hf_tokenizer(
@@ -371,15 +402,28 @@ def check_tokens(config):
         if processor is None or getattr(processor, "image_processor", None) is None:
             raise ValueError("Mixed I2V RL requires a vision-capable policy checkpoint and image processor")
     lengths = {}
+    workers = int(os.environ.get("VIDEO_RL_TOKEN_CHECK_WORKERS", "1"))
     for split in ("train", "val"):
         path = local_path(config.data[f"{split}_files"])
         rows = datasets[split]
-        sizes, preview = [], None
-        for row in rows:
-            size, rendered = prompt_tokens(row, tokenizer, processor, config.data)
-            sizes.append(size)
-            if preview is None:
-                preview = rendered
+        size, preview = prompt_tokens(rows[0], tokenizer, processor, config.data)
+        sizes = [size]
+        if workers > 1 and len(rows) > 1:
+            # Ref2VA observations (several images, frame lists) take seconds each to process; count them in
+            # parallel worker processes with the same tokenizer, processor and data settings.
+            import multiprocessing
+
+            context = multiprocessing.get_context("spawn")
+            settings = (
+                config.actor_rollout_ref.model.path,
+                config.actor_rollout_ref.model.trust_remote_code,
+                multimodal,
+                OmegaConf.to_container(config.data, resolve=True),
+            )
+            with context.Pool(workers, initializer=_token_worker_init, initargs=settings) as pool:
+                sizes += pool.map(_token_worker_count, rows[1:], chunksize=8)
+        else:
+            sizes += [prompt_tokens(row, tokenizer, processor, config.data)[0] for row in rows[1:]]
         if max(sizes) > config.data.max_prompt_length:
             raise ValueError(f"{split} tool prompt exceeds data.max_prompt_length: {max(sizes)}")
         lengths[split] = max(sizes)
@@ -389,6 +433,23 @@ def check_tokens(config):
             preview,
         )
     return lengths
+
+
+_TOKEN_WORKER = {}
+
+
+def _token_worker_init(model_path, trust_remote_code, multimodal, data_config):
+    from omegaconf import OmegaConf
+
+    from verl.utils import hf_processor, hf_tokenizer
+
+    _TOKEN_WORKER["tokenizer"] = hf_tokenizer(model_path, trust_remote_code=trust_remote_code)
+    _TOKEN_WORKER["processor"] = hf_processor(model_path, trust_remote_code=trust_remote_code) if multimodal else None
+    _TOKEN_WORKER["data"] = OmegaConf.create(data_config)
+
+
+def _token_worker_count(row):
+    return prompt_tokens(row, _TOKEN_WORKER["tokenizer"], _TOKEN_WORKER["processor"], _TOKEN_WORKER["data"])[0]
 
 
 def prompt_tokens(row, tokenizer, processor, data_config):
@@ -508,8 +569,12 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     from .mixed_data import add_parser
+    from .ref2va_data import add_parser as add_joint_parser
+    from .routing_data import add_parser as add_routing_parser
 
     add_parser(commands)
+    add_joint_parser(commands)
+    add_routing_parser(commands)
     prep = commands.add_parser("prepare")
     prep.add_argument("--run-dir", type=Path, required=True)
     prep.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
@@ -554,6 +619,14 @@ def main(argv=None):
         from .mixed_data import prepare as prepare_mixed
 
         print(json.dumps(prepare_mixed(args), indent=2))
+    elif args.command == "prepare-joint":
+        from .ref2va_data import prepare as prepare_joint
+
+        print(json.dumps(prepare_joint(args), indent=2))
+    elif args.command == "prepare-routing":
+        from .routing_data import prepare as prepare_routing
+
+        print(json.dumps(prepare_routing(args), indent=2))
     elif args.command == "status":
         protocol = load_protocol(local_path(args.run_dir) / "protocol.json")
         result = h3.server_status(protocol, timeout=args.timeout)

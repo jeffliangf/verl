@@ -67,6 +67,9 @@ video_rl:
   # Waiting for this slot does not consume the H3 in-flight deadline.
   h3_max_inflight: 32
 
+  # Ref2VA renders (task ref2va) use the gateway's separate Ref2VA pool and their own run-wide cap.
+  h3_max_inflight_ref2va: 2
+
   # Evaluation has one rollout per prompt and can admit more groups than training.
   # null reuses the frozen protocol's groups_per_worker setting.
   eval_groups_per_worker: null
@@ -127,6 +130,10 @@ video_rl:
 
   # Keep this many recent complete saves, plus the best overall evaluation score.
   checkpoint_keep_latest: 2
+
+  # Optional "task/source" list: select the best checkpoint by the mean of these evaluation sources' scores
+  # (from val/step_N/eval-summary.json) instead of the task macro average.
+  checkpoint_selection_sources: null
 
 data:
   train_batch_size: 16

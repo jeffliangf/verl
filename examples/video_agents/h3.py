@@ -46,7 +46,13 @@ RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504, 507}
 # The gateway can report a job completed shortly before its video route serves it: job 1261's download got HTTP 404
 # two seconds after completion (2026-11-23), and the same download later matched the archived checksum.
 MISSING_ARTIFACT_RETRY_SECONDS = 5
-RECOVERY_DEFAULTS = {"h3_max_request_attempts": 3, "h3_max_generation_attempts": 2, "h3_max_inflight": 2}
+RECOVERY_DEFAULTS = {
+    "h3_max_request_attempts": 3,
+    "h3_max_generation_attempts": 2,
+    "h3_max_inflight": 2,
+    # Ref2VA renders use their own worker pool behind the same gateway, with their own in-flight cap.
+    "h3_max_inflight_ref2va": 2,
+}
 SETTINGS = {
     "model": "MiniMax-H3-Base-FL2VA",
     "model_revision": "42ed227ee7df40d41602854ae760620d6eb651fe",
@@ -176,7 +182,13 @@ class Client:
             return json.load(response)
 
     def submit(self, origin, body, *, timeout=30, idempotency_key=None):
-        """Reuse a persisted caller ID when the server advertises support."""
+        """Reuse a persisted caller ID when the server advertises support.
+
+        Ref2VA references are frozen by path and sha256; their bytes are inlined only on the wire.
+        """
+        from .ref2va_inputs import inline_request
+
+        body = inline_request(body)
         with self.open(origin + ENDPOINT, body=body, timeout=timeout, idempotency_key=idempotency_key) as response:
             return json.load(response)
 
@@ -230,6 +242,30 @@ def check_unified_api(health):
         raise ValueError("The Sol-H3 gateway must advertise the complete v2 T2V/I2V contract on all ready workers")
 
 
+def check_ref2va_api(health):
+    """Ref2VA requests need the gateway's separate Ref2VA pool (Sol-H3 API.md#ref2va) with a ready worker.
+
+    A mixed gateway advertises the Ref2VA contract under api.ref2va next to its T2V/I2V contract; a gateway that serves
+    only Ref2VA advertises it as api itself (tasks ["ref2va"], as the 12-worker portal of 2026-12-01).
+    """
+    top = health.get("api") or {}
+    api = top.get("ref2va") if isinstance(top.get("ref2va"), dict) else top if top.get("tasks") == ["ref2va"] else {}
+    if (
+        "ref2va" not in top.get("tasks", [])
+        or api.get("version") != 2
+        or "ref2va" not in api.get("tasks", [])
+        or type(api.get("workers")) is not int
+        or api["workers"] < 1
+        or api.get("num_frames") != {"min": 107, "max": 362, "step": 17}
+        or not {"21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}.issubset(api.get("aspect_ratios", []))
+        or 768 not in api.get("short_edges", [])
+        or api.get("fps") != 24
+        or not {"image", "video", "audio"}.issubset(api.get("reference_types", []))
+        or api.get("max_body_bytes", 0) < 128 * 2**20
+    ):
+        raise ValueError("The Sol-H3 gateway must advertise a ready Ref2VA pool with the v2 Ref2VA contract")
+
+
 def server_status(protocol, *, timeout=5):
     """Read public health endpoints without credentials or submitting any jobs.
 
@@ -239,6 +275,9 @@ def server_status(protocol, *, timeout=5):
     if not isfinite(timeout) or timeout <= 0:
         raise ValueError("Status timeout must be positive and finite")
     expected = {key: value for key, value in protocol["h3"].items() if key not in {"duration", "seed"}}
+    # Require only the contracts this protocol's rows use: a Ref2VA-only run needs no T2V/I2V pool.
+    tasks = {s.get("task") for split in (protocol.get("samples") or {}).values() for s in split}
+    needs_unified, needs_ref2va = not tasks or bool(tasks - {"ref2va"}), "ref2va" in tasks
 
     def inspect(origin):
         try:
@@ -254,7 +293,10 @@ def server_status(protocol, *, timeout=5):
             if not isinstance(health, dict):
                 raise ValueError("Expected a health JSON object")
             if protocol.get("h3_api_version") == 2:
-                check_unified_api(health)
+                if needs_unified:
+                    check_unified_api(health)
+                if needs_ref2va:
+                    check_ref2va_api(health)
             observed = {key: health[key] for key in expected if key in health}
             if "steps" not in observed and "transformer_forwards" in health:
                 observed["steps"] = health["transformer_forwards"]
@@ -440,7 +482,7 @@ def _process_gate(slots, limit):
 
 
 @contextmanager
-def generation_slot(run_dir, limit, timings, process_limit=None):
+def generation_slot(run_dir, limit, timings, process_limit=None, pool=None):
     """Bound H3 lifecycles across processes sharing a run directory.
 
     Advisory locks release on process exit. Waiting happens before the generation
@@ -451,7 +493,7 @@ def generation_slot(run_dir, limit, timings, process_limit=None):
     """
     if process_limit is not None and (type(process_limit) is not int or process_limit < 1):
         raise ValueError("process_limit must be a positive integer or None")
-    slots = Path(run_dir) / ".h3-slots"
+    slots = Path(run_dir) / (".h3-slots" if pool is None else f".h3-slots-{pool}")
     slots.mkdir(parents=True, exist_ok=True)
     gate = _process_gate(slots, process_limit) if process_limit else None
     fields = {"limit": limit} if gate is None else {"limit": limit, "process_limit": process_limit}
@@ -710,7 +752,10 @@ class _Generation:
                     origin, health = workers[0]
                     if self.protocol.get("h3_api_version") == 2:
                         self.error_stage = "configuration"
-                        check_unified_api(health)
+                        if self.task["request"].get("task") == "ref2va":
+                            check_ref2va_api(health)
+                        else:
+                            check_unified_api(health)
                         self.error_stage = "provider"
                     keyed = health.get("idempotency_key") is True
                     self.save(

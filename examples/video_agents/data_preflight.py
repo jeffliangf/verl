@@ -56,10 +56,21 @@ def validate_native_data(config, protocol, tokenizer=None, processor=None):
                 for part in message["content"]
                 if part.get("type") == "image"
             ]
-            if len(images) != (1 if task == "i2v" else 0):
-                raise ValueError(f"Incorrect source-image binding at {split} record {index}")
-            if images and images[0]["image"] != row["images"][0]["image"]:
+            videos = [
+                part
+                for message in item["raw_prompt"]
+                if isinstance(message["content"], list)
+                for part in message["content"]
+                if part.get("type") == "video"
+            ]
+            # Ref2VA rows show every reference image and video; I2V shows its one first frame.
+            expected_images = len(row["images"]) if task == "ref2va" else (1 if task == "i2v" else 0)
+            if len(images) != expected_images or len(videos) != len(row.get("videos") or []):
+                raise ValueError(f"Incorrect image/video binding at {split} record {index}")
+            if [part["image"] for part in images] != [image["image"] for image in row["images"][: len(images)]]:
                 raise ValueError(f"Source image changed at {split} record {index}")
+            if [part["video"] for part in videos] != [video["video"] for video in row.get("videos") or []]:
+                raise ValueError(f"Reference video changed at {split} record {index}")
             if item["extra_info"]["id"] != protocol["samples"][split][index]["id"]:
                 raise ValueError("Native record and frozen reward sample disagree")
             counts[task] += 1
@@ -97,7 +108,7 @@ def preflight(run):
     assets = {}
     for samples in protocol["samples"].values():
         for sample in samples:
-            for asset in [sample.get("image"), *sample.get("references", {}).values()]:
+            for asset in [sample.get("image"), *sample.get("references", {}).values(), *sample.get("media", [])]:
                 if asset:
                     if assets.setdefault(asset["path"], asset["sha256"]) != asset["sha256"]:
                         raise ValueError("Conflicting frozen media hashes")

@@ -24,6 +24,15 @@ def video_features(first_record):
         raise ValueError("Mixed video records require an images list, including [] for T2V")
     features = datasets.Features.from_arrow_schema(pa.Table.from_pylist([first_record]).schema)
     features["images"] = datasets.List({"image": datasets.Value("string"), "max_pixels": datasets.Value("int64")})
+    if "videos" in first_record:
+        # Joint runs: Ref2VA reference videos as their 2-fps frame lists; T2V/I2V rows carry [].
+        features["videos"] = datasets.List(
+            {
+                "video": datasets.List(datasets.Value("string")),
+                "sample_fps": datasets.Value("float64"),
+                "max_pixels": datasets.Value("int64"),
+            }
+        )
     if "tools" in first_record:
         # Rows with several tools (inspection RL) have different parameter schemas. An inferred
         # Arrow struct would merge their properties and add nulls to every tool, so store each
