@@ -11,12 +11,12 @@
 """Make the policy's copies of Ref2VA reference videos.
 
 ``<sha256>.mp4`` is an H.264, upright, silent, 24-fps copy. ``--frames DIR`` then writes ``DIR/<sha256>/NNNN.jpg``,
-the 2-fps frames (at most 30) the policy actually sees: verl passes them as a frame list, so no video decoder is
-needed in the training environment.
+the frames the policy actually sees (VIDEO_FPS, at most VIDEO_MAX_FRAMES): verl passes them as a frame list, so no
+video decoder is needed in the training environment.
 
-The policy samples 2 frames per second at about 230k pixels (ref2va_inputs.VIDEO_*). Source references include
-HEVC, MOV, 60 fps and rotated phone clips at up to 1080p; decoding them in every rollout would be slow and
-decoder-dependent. The generator and the judge always receive the original files.
+The policy samples VIDEO_FPS frames per second at up to VIDEO_MAX_PIXELS pixels (ref2va_inputs.VIDEO_*). Source
+references include HEVC, MOV, 60 fps and rotated phone clips at up to 1080p; decoding them in every rollout would be
+slow and decoder-dependent. The generator and the judge always receive the original files.
 
     python -m examples.video_agents.ref2va_policy_videos --out data/ref2va_policy_videos \\
         --ffmpeg <ffmpeg> data/ref2va_mixed_train_5555.jsonl data/ref2va_mixed_eval_200_cir.jsonl
@@ -97,7 +97,7 @@ def transcode(ffmpeg, digest, source, out):
 
 
 def extract_frames(ffmpeg, digest, copies, frames):
-    """2-fps JPEG frames of the policy copy, written to a temporary directory and renamed when complete."""
+    """VIDEO_FPS JPEG frames of the policy copy, written to a temporary directory and renamed when complete."""
     target = frames / digest
     if target.is_dir() and any(target.glob("*.jpg")):
         return digest, "exists"
@@ -138,7 +138,7 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--ffmpeg", required=True)
     parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--frames", type=Path, help="Also write the policy's 2-fps frames here")
+    parser.add_argument("--frames", type=Path, help="Also write the policy's VIDEO_FPS frames here")
     parser.add_argument("datasets", nargs="+")
     args = parser.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)

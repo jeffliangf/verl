@@ -77,7 +77,7 @@ def load_notes(path):
 
 
 def policy_videos(directory):
-    """The policy's view of each reference video: its 2-fps frames, DIR/<sha256>/NNNN.jpg."""
+    """The policy's view of each reference video: its frames at ref2va_inputs.VIDEO_FPS, DIR/<sha256>/NNNN.jpg."""
     return {
         path.name: sorted(str(frame) for frame in path.glob("*.jpg"))
         for path in Path(directory).iterdir()

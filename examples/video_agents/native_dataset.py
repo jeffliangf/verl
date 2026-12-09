@@ -25,7 +25,7 @@ def video_features(first_record):
     features = datasets.Features.from_arrow_schema(pa.Table.from_pylist([first_record]).schema)
     features["images"] = datasets.List({"image": datasets.Value("string"), "max_pixels": datasets.Value("int64")})
     if "videos" in first_record:
-        # Joint runs: Ref2VA reference videos as their 2-fps frame lists; T2V/I2V rows carry [].
+        # Joint runs: Ref2VA reference videos as their frame lists (ref2va_inputs.VIDEO_FPS); T2V/I2V rows carry [].
         features["videos"] = datasets.List(
             {
                 "video": datasets.List(datasets.Value("string")),

@@ -37,12 +37,14 @@ SECTIONS = (
     "overall_soundscape",
     "non_diegetic_music",
 )
-# Policy observation budget: the worker resizes reference images to a 512-pixel short edge, so the policy gets
-# about 392 vision tokens per image (32x32 pixels per token for Qwen3-VL) and videos at 2 fps.
-IMAGE_MAX_PIXELS = 401_408
-VIDEO_MAX_PIXELS = 230_400
-VIDEO_FPS = 2.0
-VIDEO_MAX_FRAMES = 30
+# Policy observation budget (2026-12-07): a reference image gets the I2V first frame's budget, at most 576 vision
+# tokens (32x32 pixels per token for Qwen3-VL), and a reference video is sampled at 1 fps with frames of the same
+# pixel budget (1024x576 for 16:9), at most 15 frames. Qwen3-VL merges each pair of frames into one block, so at 1 fps
+# one block of up to 576 tokens covers 2 s. Before: 401,408-pixel images (~364 tokens), 2-fps 640x360 frames, 30 max.
+IMAGE_MAX_PIXELS = 589_824
+VIDEO_MAX_PIXELS = 589_824
+VIDEO_FPS = 1.0
+VIDEO_MAX_FRAMES = 15
 
 LABEL_RE = re.compile(r"<(Picture|Video|Audio)\s*(\d+)>")
 SHOT_TIME_RE = re.compile(r"\[Shot\s*(\d+)\]\s*At\s*(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?")
@@ -195,7 +197,7 @@ def request_text(row, notes=None, video_paths=None):
 
     ``notes`` maps a reference sha256 to its audio note. Editing rows carry their source soundtrack note in
     ``row["audio_note"]``. ``video_paths`` maps a reference video's sha256 to the policy's copy: a small H.264
-    file, or a list of its 2-fps frames (what training uses). The generator always receives the original file.
+    file, or a list of its VIDEO_FPS frames (what training uses). The generator always receives the original file.
     Returns (text with <image>/<video> placeholders, images, videos) in the verl dataset format (dicts with the
     observation budget).
     """
@@ -221,7 +223,7 @@ def request_text(row, notes=None, video_paths=None):
             )
             copy = (video_paths or {}).get(ref["sha256"], ref["path"])
             if isinstance(copy, list):
-                # Pre-extracted 2-fps frames: verl's frame-list path needs no video decoder.
+                # Pre-extracted VIDEO_FPS frames: verl's frame-list path needs no video decoder.
                 videos.append({"video": list(copy), "sample_fps": VIDEO_FPS, "max_pixels": VIDEO_MAX_PIXELS})
             else:
                 videos.append(
